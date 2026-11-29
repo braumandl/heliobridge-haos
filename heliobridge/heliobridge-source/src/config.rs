@@ -1,10 +1,14 @@
-//! Configuration, entirely from the environment.
+//! Configuration, from the environment and the command line — and, in a Home Assistant app, from the
+//! Supervisor's API.
 //!
 //! `clap` derive gives the environment variables, `--help`, validation and defaults from one
-//! definition. Every variable is prefixed `HELIOBRIDGE_`.
+//! definition. Every variable is prefixed `HELIOBRIDGE_` except the two that name where the Supervisor's
+//! answers come from, which belong with the Supervisor's own `SUPERVISOR_TOKEN`.
+
+mod supervisor;
 
 use core::time::Duration;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 
 use clap::Parser;
@@ -17,6 +21,8 @@ use crate::homeassistant::topics::{self, Topics};
 use crate::record::{self, RecorderConfig};
 
 use crate::server::access::{Devices, Peers};
+
+pub use supervisor::{Applied, SupervisorError};
 
 /// Command-line and environment options for firmware the cloud advertises.
 ///
@@ -95,10 +101,13 @@ pub const DEFAULT_DISCOVERY_PREFIX: &str = "homeassistant";
 /// Default tracing filter.
 pub const DEFAULT_LOG: &str = "info";
 
+/// The port a name server is asked on when an entry names none.
+pub const DNS_PORT: u16 = 53;
+
 /// What to do instead of serving.
 ///
 /// Absent means serve, so the ordinary invocation is unchanged and every flag below still applies.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::Subcommand)]
+#[derive(Debug, Clone, PartialEq, Eq, clap::Subcommand)]
 pub enum Command {
     /// Ask a running heliobridge whether it is alive, and exit 0 if it is.
     ///
@@ -107,6 +116,21 @@ pub enum Command {
     /// to be absent for hours at a time, and a health signal that said otherwise would call a working
     /// deployment broken every night.
     Healthz,
+
+    /// Send one request to a running heliobridge's control API and print the answer.
+    ///
+    /// Talks to the socket in `--control-socket`, the same setting the server reads, so inside a container
+    /// this needs only the request: `heliobridge control GET /devices`. The answer is printed as it arrives, so a
+    /// streamed one appears line by line. An error status exits non-zero with the answer on standard error.
+    /// For an image with no shell and no `curl`, where `docker exec` can still run this binary.
+    Control {
+        /// `GET`, `PUT`, `POST` or `DELETE`.
+        method: String,
+        /// The route, such as `/devices` or `/devices/<serial>/settings`.
+        path: String,
+        /// A JSON body, for the routes that take one: `'{"value":100}'`.
+        body: Option<String>,
+    },
 }
 
 /// A local MQTT bridge for the Growatt Nexa 2000.
@@ -131,12 +155,21 @@ pub struct Config {
     pub listen: SocketAddr,
 
     /// PEM certificate to present to the device. Generated on first run if unset.
+    ///
+    /// A relative path is found in `--cert-dir`.
     #[arg(long, env = "HELIOBRIDGE_TLS_CERT", value_parser = path_allowing_empty)]
     pub tls_cert: Option<PathBuf>,
 
-    /// PEM private key matching `--tls-cert`.
+    /// PEM private key matching `--tls-cert`. A relative path is found in `--cert-dir`.
     #[arg(long, env = "HELIOBRIDGE_TLS_KEY", value_parser = path_allowing_empty)]
     pub tls_key: Option<PathBuf>,
+
+    /// Directory a relative `--tls-cert` or `--tls-key` is found in. Defaults to the state directory.
+    ///
+    /// An absolute path is used as it is. A Home Assistant app sets this to `/ssl`, so the options name a
+    /// certificate the way every other app's do: `fullchain.pem`.
+    #[arg(long, env = "HELIOBRIDGE_CERT_DIR", value_parser = path_allowing_empty)]
+    pub cert_dir: Option<PathBuf>,
 
     /// Where to keep the generated certificate and cached state.
     ///
@@ -317,6 +350,16 @@ pub struct Config {
     #[arg(long, env = "HELIOBRIDGE_CLOUD_PORT")]
     pub cloud_port: Option<u16>,
 
+    /// Name servers to look the cloud host up through, instead of the system's resolver.
+    ///
+    /// For a network whose DNS override points the cloud's name at this program: the relay would otherwise
+    /// resolve it to this program too. Comma-separated addresses, each with an optional port —
+    /// `9.9.9.9,1.1.1.1` or `[2620:fe::fe]:53` — asked in order, over UDP with TCP for a long answer. Empty
+    /// uses the system's resolver. An entry that cannot be read is a startup failure. Only the relay's
+    /// lookup is affected.
+    #[arg(long, env = "HELIOBRIDGE_CLOUD_RESOLVER", default_value = "")]
+    pub cloud_resolver: String,
+
     /// How much authority the vendor cloud keeps while relaying.
     ///
     /// In every mode the vendor app keeps **displaying** correctly; what differs is what it may change.
@@ -361,6 +404,24 @@ pub struct Config {
     /// Log format.
     #[arg(long, env = "HELIOBRIDGE_LOG_FORMAT", default_value = "text")]
     pub log_format: LogFormat,
+
+    /// Fetch the options from the Home Assistant Supervisor at this URL, and apply them. Off unless set.
+    ///
+    /// For a Home Assistant app, where it is `http://supervisor/addons/self/options/config`. Each option is
+    /// the setting of the same name — `allow_writes` is `--allow-writes`, `log_level` is `--log`,
+    /// `mqtt_password` is `--mqtt-pass` — and wins over the command line and the environment; an option the
+    /// answer leaves out leaves its setting alone. The request carries `SUPERVISOR_TOKEN` when that is set.
+    /// Any server answering the same JSON can stand in, and a failed request stops startup.
+    #[arg(long, env = "SUPERVISOR_OPTIONS_URL")]
+    pub supervisor_options_url: Option<String>,
+
+    /// Fetch the broker from the Home Assistant Supervisor at this URL. Off unless set.
+    ///
+    /// For a Home Assistant app, where it is `http://supervisor/services/mqtt`. Only asked when the options
+    /// fetched through `--supervisor-options-url` name no `mqtt_url` of their own; its host, port, TLS flag
+    /// and credentials then replace any broker settings.
+    #[arg(long, env = "SUPERVISOR_MQTT_SERVICE_URL")]
+    pub supervisor_mqtt_service_url: Option<String>,
 }
 
 /// Accept a path written as an empty string, leaving [`Config::ignoring_empty`] to treat it as absent.
@@ -406,6 +467,26 @@ impl Config {
         Self::parse().ignoring_empty()
     }
 
+    /// This configuration with the Supervisor's options and broker applied, when `--supervisor-options-url`
+    /// names where to fetch them; `None` when it does not, or when running a subcommand.
+    ///
+    /// The subcommands are left alone: `heliobridge control` run through `docker exec` inside an app shares the
+    /// app's environment, and needs nothing more than the control socket it already names.
+    ///
+    /// # Errors
+    ///
+    /// [`SupervisorError`], naming the request or the option at fault.
+    pub fn supervised(&self) -> Result<Option<(Self, Applied)>, SupervisorError> {
+        if self.command.is_some() {
+            return Ok(None);
+        }
+        let Some(options_url) = self.supervisor_options_url.as_deref() else {
+            return Ok(None);
+        };
+        let (config, applied) = supervisor::configure(self, options_url, self.supervisor_mqtt_service_url.as_deref())?;
+        Ok(Some((config.ignoring_empty(), applied)))
+    }
+
     /// Treat a setting cleared to an empty string as one that was never given.
     ///
     /// A variable that is always *set* and sometimes empty is how the container world configures things:
@@ -419,6 +500,7 @@ impl Config {
     fn ignoring_empty(mut self) -> Self {
         self.tls_cert = given_path(self.tls_cert);
         self.tls_key = given_path(self.tls_key);
+        self.cert_dir = given_path(self.cert_dir);
         self.record_dir = given_path(self.record_dir);
         self.firmware.dir = given_path(self.firmware.dir.take());
         self.control_socket = given_path(self.control_socket);
@@ -429,6 +511,8 @@ impl Config {
         self.mqtt_client_cert = given_path(self.mqtt_client_cert);
         self.mqtt_client_key = given_path(self.mqtt_client_key);
         self.mqtt_instance = given(self.mqtt_instance);
+        self.supervisor_options_url = given(self.supervisor_options_url);
+        self.supervisor_mqtt_service_url = given(self.supervisor_mqtt_service_url);
 
         self.state_dir = given_path(Some(self.state_dir)).unwrap_or_else(default_state_dir);
         self.mqtt_base = given_or(self.mqtt_base, DEFAULT_MQTT_BASE);
@@ -522,6 +606,25 @@ impl Config {
         Devices::parse(&self.allow_devices)
     }
 
+    /// The name servers the relay looks the cloud up through; empty for the system's resolver.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the entry that could not be read.
+    pub fn cloud_resolvers(&self) -> Result<Vec<SocketAddr>, String> {
+        self.cloud_resolver
+            .split(',')
+            .map(str::trim)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                entry
+                    .parse::<SocketAddr>()
+                    .or_else(|_| entry.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, DNS_PORT)))
+                    .map_err(|_| format!("--cloud-resolver: {entry:?} is not an address, or an address and port"))
+            })
+            .collect()
+    }
+
     /// What everything is called on the broker.
     pub fn topics(&self) -> Topics {
         Topics {
@@ -574,7 +677,7 @@ impl Config {
         }
     }
 
-    /// Whether both halves of a supplied certificate are present.
+    /// The supplied certificate and key, found in the certificate directory when relative.
     ///
     /// Supplying only one is a configuration mistake worth naming rather than silently falling back to
     /// a generated certificate, which would look like the supplied one being ignored.
@@ -582,9 +685,11 @@ impl Config {
     /// # Errors
     ///
     /// A message naming which half is missing, suitable for printing as-is.
-    pub const fn tls_pair(&self) -> Result<Option<(&PathBuf, &PathBuf)>, &'static str> {
+    pub fn tls_pair(&self) -> Result<Option<(PathBuf, PathBuf)>, &'static str> {
+        // `join` replaces the base with an absolute path, which is what "used as it is" means.
+        let dir = self.cert_dir.as_ref().unwrap_or(&self.state_dir);
         match (self.tls_cert.as_ref(), self.tls_key.as_ref()) {
-            (Some(cert), Some(key)) => Ok(Some((cert, key))),
+            (Some(cert), Some(key)) => Ok(Some((dir.join(cert), dir.join(key)))),
             (None, None) => Ok(None),
             (Some(_), None) => Err("HELIOBRIDGE_TLS_CERT is set but HELIOBRIDGE_TLS_KEY is not"),
             (None, Some(_)) => Err("HELIOBRIDGE_TLS_KEY is set but HELIOBRIDGE_TLS_CERT is not"),
@@ -604,6 +709,25 @@ mod tests {
         let mut command_line = vec!["heliobridge"];
         command_line.extend_from_slice(flags);
         Config::try_parse_from(command_line).expect("parse")
+    }
+
+    #[test]
+    fn cloud_resolvers_take_addresses_with_or_without_a_port() {
+        let config = parse(&["--cloud-resolver", "9.9.9.9, 1.1.1.1:5353,[2620:fe::fe]:53"]);
+        let servers: Vec<String> = config
+            .cloud_resolvers()
+            .expect("valid")
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(servers, ["9.9.9.9:53", "1.1.1.1:5353", "[2620:fe::fe]:53"]);
+
+        assert!(
+            parse(&[]).cloud_resolvers().expect("empty").is_empty(),
+            "unset is the system's resolver"
+        );
+        // A name would need a resolver to find the resolver, and a typo must not silently mean "system".
+        assert!(parse(&["--cloud-resolver", "dns.quad9.net"]).cloud_resolvers().is_err());
     }
 
     #[test]

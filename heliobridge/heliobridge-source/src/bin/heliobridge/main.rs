@@ -3,15 +3,16 @@
 //! This lives in `src/bin/heliobridge/` rather than `src/main.rs` so that a second binary is a second
 //! directory, with no `Cargo.toml` change and no restructuring.
 
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use heliobridge::VERSION;
-use heliobridge::config::{Command, Config, LogFormat};
+use heliobridge::config::{Applied, Command, Config, LogFormat};
 use heliobridge::control::{self, Registry};
 use heliobridge::driver::Driver;
 use heliobridge::driver::Enrols;
-use heliobridge::driver::upstream::Target;
+use heliobridge::driver::upstream::{Resolver, Target};
 use heliobridge::growatt::driver::Growatt;
 use heliobridge::homeassistant::broker::{BrokerConfig, BrokerUrl};
 use heliobridge::homeassistant::command;
@@ -28,7 +29,27 @@ use tracing_subscriber::util::SubscriberInitExt as _;
 fn main() -> ExitCode {
     let config = Config::from_env();
 
+    // Before logging starts: logging writes to standard output, which is where this prints the answer.
+    if let Some(Command::Control { method, path, body }) = &config.command {
+        return control(&config, method, path, body.as_deref());
+    }
+
+    // Before logging too, since the options may set its level and format. A failure is reported under the
+    // configuration from the environment, which is all there is to go by.
+    let (config, applied) = match config.supervised() {
+        Ok(Some((supervised, applied))) => (supervised, Some(applied)),
+        Ok(None) => (config, None),
+        Err(error) => {
+            init_tracing(&config);
+            tracing::error!("{}", chain(&error));
+            return ExitCode::FAILURE;
+        }
+    };
+
     init_tracing(&config);
+    if let Some(applied) = applied {
+        report(&applied);
+    }
 
     // A question with an exit code rather than a program that serves. Answered through tracing like
     // everything else, so a failure reaches wherever the deployment already collects output.
@@ -40,6 +61,59 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
             tracing::error!("{message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Say what the Supervisor configured. Option names only: their values include the broker password.
+fn report(applied: &Applied) {
+    tracing::info!("configured from the Supervisor's options");
+    for name in &applied.unknown {
+        tracing::warn!(option = %name, "not a setting this version knows; ignored");
+    }
+    if let Some(broker) = &applied.broker {
+        tracing::info!(%broker, "using the broker the Supervisor names");
+    }
+}
+
+/// One request to a running server's control API, answered on standard output.
+///
+/// Problems go to standard error as plain text rather than through tracing, so a pipe receives the answer
+/// and nothing else.
+fn control(config: &Config, method: &str, path: &str, body: Option<&str>) -> ExitCode {
+    let mut stderr = std::io::stderr();
+    let Some(socket) = config.control_socket.as_deref() else {
+        drop(writeln!(
+            stderr,
+            "heliobridge control: no control socket is configured; set HELIOBRIDGE_CONTROL_SOCKET or --control-socket"
+        ));
+        return ExitCode::FAILURE;
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            drop(writeln!(
+                stderr,
+                "heliobridge control: could not start the async runtime: {error}"
+            ));
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let answer = runtime.block_on(control::client::request(
+        socket,
+        method,
+        path,
+        body,
+        &mut tokio::io::stdout(),
+        &mut tokio::io::stderr(),
+    ));
+    match answer {
+        Ok(status) if status.is_success() => ExitCode::SUCCESS,
+        Ok(_) => ExitCode::FAILURE,
+        Err(error) => {
+            drop(writeln!(stderr, "heliobridge control: {}", chain(&error)));
             ExitCode::FAILURE
         }
     }
@@ -110,14 +184,18 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
     /// The certificate is the driver's business too: a device dialing its manufacturer's host name and
     /// reaching this program has to be offered something that looks like what it expected.
     fn new(config: &'a Config, driver: Arc<D>) -> Result<Self, String> {
-        let pair = config.tls_pair().map_err(str::to_owned)?;
-        let (cert, key) = match pair {
-            Some((cert, key)) => (Some(cert.as_path()), Some(key.as_path())),
+        let (cert, key) = match config.tls_pair().map_err(str::to_owned)? {
+            Some((cert, key)) => (Some(cert), Some(key)),
             None => (None, None),
         };
 
-        let (server_tls, origin) = server::server_config(cert, key, &config.state_dir, driver.certificate_names())
-            .map_err(|error| format!("TLS setup failed: {}", chain(&error)))?;
+        let (server_tls, origin) = server::server_config(
+            cert.as_deref(),
+            key.as_deref(),
+            &config.state_dir,
+            driver.certificate_names(),
+        )
+        .map_err(|error| format!("TLS setup failed: {}", chain(&error)))?;
         tracing::info!(%origin, state_dir = %config.state_dir.display(), "certificate ready");
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -165,9 +243,20 @@ impl<'a, D: Driver + Enrols> Bridge<'a, D> {
              Telemetry, identity and settings snapshots are always forwarded"
         );
 
+        let servers = self.config.cloud_resolvers()?;
+        let resolver = Resolver::through(&servers)
+            .map_err(|error| format!("cloud relay misconfigured: the resolver could not be built: {error}"))?;
+        if !servers.is_empty() {
+            tracing::info!(
+                servers = ?servers,
+                "looking the cloud up through these name servers rather than the system's resolver"
+            );
+        }
+
         self.cloud = Some(Target {
             endpoint,
             tls: self.client_tls.clone(),
+            resolver,
         });
         Ok(self)
     }

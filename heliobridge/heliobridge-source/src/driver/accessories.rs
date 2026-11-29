@@ -39,6 +39,9 @@ pub struct Enrolled {
     pub serial: Option<u64>,
     /// Where the device found it, absent until it has.
     pub address: Option<String>,
+    /// Set on an unpaired entry when the list also holds a paired one: the number of the paired entry. While
+    /// this entry exists the device does not use that accessory's reading. Deleting this entry fixes it.
+    pub blocks: Option<u16>,
 }
 
 /// A driver that can enrol an accessory reached over the local network.
@@ -71,8 +74,8 @@ pub trait Enrols {
     /// A report, so an entry that does not parse is left out rather than failing the rest.
     fn enrolled(&self, value: &str) -> Vec<Enrolled>;
 
-    /// The serial a search-result register is reporting, if it is reporting one.
-    fn accessory_found(&self, value: &str) -> Option<u64>;
+    /// The serials a search-result register is reporting, in its order; none when it reports nothing.
+    fn accessory_found(&self, value: &str) -> Vec<u64>;
 
     /// The name of the register holding accessories reached over the local network.
     fn accessory_list(&self) -> &'static str;

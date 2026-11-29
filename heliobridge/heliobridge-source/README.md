@@ -75,6 +75,17 @@ A destination NAT rule works equally well. Heliobridge generates its own certifi
 With `--cloud-relay` it also dials the real endpoint and passes traffic both ways, so the vendor app
 keeps working while everything is decoded locally.
 
+**The relay has to find the real cloud, not this program.** If the DNS override that sends the device here
+also answers heliobridge's own lookups, the relay resolves `mqtt.growatt.com` to its own host. It notices
+when it dials an address of the machine it runs on and logs an error saying so, then keeps retrying as it
+would after any failure; behind a container's port mapping the attempt fails at the cloud's certificate
+instead. Three ways out, best first: point the datalogger at heliobridge directly (its broker address,
+config registers 17–19, writable over Bluetooth with heliobind), so no override is needed; limit the
+override to the device — a destination NAT rule matching its address, or a per-client rule in the DNS
+server; or set `HELIOBRIDGE_CLOUD_RESOLVER` so the relay asks other name servers. The last is the one for
+Home Assistant OS, where apps share the system's DNS. The cloud's certificate is checked either way, so a
+wrong answer from a resolver can fail the connection but never make the relay trust another server.
+
 ## Configuration
 
 One binary, no configuration file. Every option is a flag with a matching `HELIOBRIDGE_*`
@@ -90,7 +101,8 @@ regenerated when missing. Point `HELIOBRIDGE_STATE_DIR` somewhere durable to kee
 | Variable | Default | What it does |
 |---|---|---|
 | `HELIOBRIDGE_LISTEN` | `0.0.0.0:7006` | Device-facing TLS listener |
-| `HELIOBRIDGE_TLS_CERT` / `_KEY` | generated | Certificate presented to the device |
+| `HELIOBRIDGE_TLS_CERT` / `_KEY` | generated | Certificate presented to the device. A relative path is found in `HELIOBRIDGE_CERT_DIR` |
+| `HELIOBRIDGE_CERT_DIR` | the state directory | Where a relative certificate and key are found |
 | `HELIOBRIDGE_STATE_DIR` | `$TMPDIR/heliobridge` | Generated certificate and cached state |
 | `HELIOBRIDGE_CONTROL_SOCKET` | off | Unix socket for the control API, mode 0600 |
 | `HELIOBRIDGE_ALLOW_FROM` | any | Addresses and networks the device may connect from |
@@ -107,6 +119,7 @@ regenerated when missing. Point `HELIOBRIDGE_STATE_DIR` somewhere durable to kee
 | `HELIOBRIDGE_ALLOW_POWER_PLUS` | `true` | `false` does the same for `power_plus` alone |
 | `HELIOBRIDGE_OFFLINE_AFTER` | `30` | Seconds without telemetry before the device is reported absent |
 | `HELIOBRIDGE_CLOUD_RELAY` | off | Relay to the vendor cloud |
+| `HELIOBRIDGE_CLOUD_RESOLVER` | the system's | Name servers to look the cloud up through, e.g. `9.9.9.9,1.1.1.1` |
 | `HELIOBRIDGE_RELAY_MODE` | `controls` | How much authority the cloud keeps |
 | `HELIOBRIDGE_RELAY_ANSWERS` | `cloud-only` | Which answers to earlier commands reach the cloud |
 | `HELIOBRIDGE_RELAY_ACCESSORY_PAIRING` | `false` | Let the cloud write the accessory list, and nothing else in the config space |
@@ -115,6 +128,28 @@ regenerated when missing. Point `HELIOBRIDGE_STATE_DIR` somewhere durable to kee
 | `HELIOBRIDGE_FIRMWARE_MAX_BYTES` | `16777216` | Cap on a single firmware download |
 | `HELIOBRIDGE_RECORD_DIR` | off | Record raw frames for analysis |
 | `HELIOBRIDGE_LOG` | `info` | Tracing filter, per subsystem |
+| `SUPERVISOR_OPTIONS_URL` | off | Fetch options from the Home Assistant Supervisor (below) |
+| `SUPERVISOR_MQTT_SERVICE_URL` | off | Fetch the broker from the Home Assistant Supervisor (below) |
+
+### Configuration from the Home Assistant Supervisor
+
+A Home Assistant app cannot read its options file as an unprivileged user, so heliobridge can ask the
+Supervisor's API for them instead. Setting `SUPERVISOR_OPTIONS_URL` turns this on; the two URLs are named
+for the Supervisor because both requests carry its token, `SUPERVISOR_TOKEN`, when that is set.
+
+- `SUPERVISOR_OPTIONS_URL` (`http://supervisor/addons/self/options/config` in an app) answers the app's
+  options. Each is the setting of the same name without the prefix, in lower case — `allow_writes`,
+  `cloud_relay`, `relay_mode`, `cloud_resolver`, `allow_from`, `allow_devices`, `slots`, `offline_after`,
+  `mqtt_url`, `mqtt_user`, `tls_cert`, `tls_key` — plus `log_level` for `HELIOBRIDGE_LOG` and
+  `mqtt_password` for `HELIOBRIDGE_MQTT_PASS`. An option given wins over the flag and the variable; one
+  absent or `null` leaves the setting alone. An option this version does not know is logged and ignored.
+- `SUPERVISOR_MQTT_SERVICE_URL` (`http://supervisor/services/mqtt`) answers the broker, used unless the
+  options name an `mqtt_url` of their own. Its host, port, TLS flag and credentials replace every broker
+  setting.
+
+Both answer in the Supervisor's envelope, `{"result": "ok", "data": {…}}`, so anything serving the same
+JSON can stand in for the Supervisor. A request that fails, or a value of the wrong type, stops startup
+with a message naming the URL; the subcommands never ask.
 
 ### Who may connect
 
@@ -220,7 +255,9 @@ homeassistant/<component>/heliobridge/<serial>_<field>/config   discovery, retai
 Each entity reads one field out of the shared object with a `value_template`, so a telemetry cycle is one
 publish rather than sixty. Discovery is retained and republished on every broker connection, which makes a
 broker restart, a network blip and a first start the same case; an entity that leaves the catalogue is
-withdrawn with an empty payload rather than left behind.
+withdrawn with an empty payload rather than left behind. While the broker is away, retained messages wait
+for it, the latest per topic, and telemetry is dropped. A broker that stops answering pings is given up on
+within about 40 seconds and reconnected to, rather than left until the kernel notices.
 
 **Two availability topics, listed by every reading with `availability_mode: all`.** This program dying is a
 last will, which the broker publishes for us. A *device* going away is something only this program can see,
@@ -235,6 +272,21 @@ sensor a zero reads as a counter reset and the next real value is counted as a d
 a repeated value is a flat line indistinguishable from a real one. The entity goes `unavailable` and Home
 Assistant records a gap. Two entities carry only *this program's* availability, so they keep working through
 an outage and say how stale everything else is: **Device connected** and **Last update**.
+
+**Power is published as measured, not as the device presents it.** The device's own figures for solar,
+battery and AC power are a summary for its app: balanced so they add up, which counts the inverter's
+conversion loss as battery charge, and with small values shown as zero — so a frame can read 0 W of solar
+beside four strings delivering 190 W. **PV power**, **Battery power** and **AC power** carry what
+was measured instead: the strings' voltage times current, the battery's current times the inverter's input
+voltage, and the inverter's own output at a tenth of a watt. That input voltage is published as **Inverter
+input voltage**: it is the pack voltage only while current flows, and floats while the battery is idle.
+**Conversion loss** is what the unit consumed itself — solar in, less battery and AC out. The device's
+figures stay available as **… (reported)**, switched off: they are what the vendor's app shows. What is
+measured depends on the product: a NOAH 2000 reports no battery measurement, so its Battery power stays the
+device's own figure and it has no Conversion loss. For the
+Energy dashboard, use the device's energy counters (PV energy today, Battery charge energy today, Battery
+discharge energy today), which agree with the measured side. Telemetry is published once the device has
+said which product it is, a few seconds into each session.
 
 **Commands** arrive as a JSON object on `heliobridge/<serial>/set`, naming a setting and a value — which is
 what the discovery messages tell Home Assistant to send, and what `mosquitto_pub` can send by hand:
@@ -394,7 +446,7 @@ $ curl $SOCK -X DELETE "http://local/devices/$SERIAL/accessories/network/discove
 {"accessories":[{"transport":"network","kind":"discovered","entry":111,"mode":7,
   "name":"187723572702975","state":"deleted","state_code":5,
   "serial":"187723572702975","mac":"aa:bb:cc:dd:ee:ff","address":"192.168.2.212",
-  "in_use":null,"manufacturer":null,"model":null,"access":null,"communicating":null}],
+  "in_use":null,"manufacturer":null,"model":null,"access":null,"communicating":null,"blocks":null}],
  "detail":"a delete tombstones the entry rather than removing it; a later search revives it in place, keeping its number"}
 ```
 
@@ -404,6 +456,12 @@ The serial and the MAC are accepted wherever either appears.
 entry does not restart it: the device makes a *second* entry, whose search finds nothing, and whose presence
 stops the paired accessory being polled until it is deleted. Replacing one is `{"model":…,"replace":true}`,
 which deletes first.
+
+The same second entry can come from outside: a pairing in the vendor's app that fails part-way leaves one
+behind, and the paired meter stops being used with nothing else saying why. heliobridge logs a warning
+whenever the device's report shows an unpaired entry beside a paired one, and the listing marks it with
+`"blocks"`, the number of the paired entry it is blocking. Deleting that entry alone restores the reading;
+the pairing is not touched.
 
 Delete and re-enrol without a restart in between, and keep the gap short: the accessory list rides in the
 connect-time report the vendor's cloud reads, so a reconnect inside that window tells it the accessory is
@@ -525,6 +583,20 @@ wants one to persist writes it again inside that window. The device reports what
 A `{key}` is a field name or a register number. The config space is 146 registers, 0 to 145; the device
 volunteers 32 of them on connect and answers the rest only when asked.
 
+### Without curl
+
+`heliobridge control` is a client for the same API, for where there is no `curl` — inside the container
+image, for one. It reads the same `HELIOBRIDGE_CONTROL_SOCKET` and takes a method, a route and an optional
+JSON body:
+
+```sh
+$ heliobridge control GET /devices
+$ heliobridge control PUT /devices/$SERIAL/settings/slot1_output_power '{"value":100}'
+```
+
+It prints the answer as it arrives, so a streamed one shows line by line, and exits non-zero on an error
+status, with the status and the answer on standard error.
+
 ### Reading configuration in bulk
 
 `config/read` answers `application/jsonl` — one JSON object per register as the device answers for it, then
@@ -630,10 +702,17 @@ curl --unix-socket /var/lib/docker/volumes/heliobridge_state/_data/control.sock 
 
 Or from another container that mounts the same volume. There is no shell to `exec` into.
 
+The binary is its own client, though, so `docker exec` can run that instead:
+
+```sh
+docker exec heliobridge /heliobridge control GET /devices
+```
+
 ### Health
 
-`GET /healthz` on the device-facing port answers `ok` when the server is serving, and is accepted only
-from loopback:
+`GET /healthz` on the device-facing port answers `ok` when the server is serving. It is answered from
+anywhere, ahead of `HELIOBRIDGE_ALLOW_FROM`, so a supervisor checking from another container — Home
+Assistant's watchdog, say — reaches it too; it says nothing a port scan would not:
 
 ```sh
 curl http://127.0.0.1:7006/healthz

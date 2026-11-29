@@ -306,9 +306,10 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         Entry::int(12, "battery_pack_count", Observed),
         Entry::float(13, "battery_soc_total", Percent, Scaling::UNIT, Verified),
         // The BMS's `HeatState`, relayed unchanged: bit n is set while pack n+1's heater relay is on, read
-        // out of the BMS's reply builder. The heater runs only while charging, below 3.1 or 5.1 °C depending
-        // on the hardware variant. Seen 0 → 1 → 0 across a heating cycle that started at 0 °C, in step with
-        // a 120 W drop in what reached the cells.
+        // out of the BMS's reply builder. The heater runs while a charging source is present — solar alone
+        // counts, with the battery idle — below 3.1 or 5.1 °C depending on the hardware variant. Seen 0 → 1 → 0
+        // across a heating cycle that started at 0 °C, in step with a 120 W drop in what reached the cells; and
+        // on weak sun, switching every few seconds for five hours (F193).
         Entry::int(14, "battery_heater_state", Observed),
         // The BMS's `APPGuZhangState`, relayed unchanged: bit n is set while pack n+1's protection word
         // carries a fault — cell or pack under- and overvoltage, over-temperature, overcurrent and its
@@ -342,15 +343,26 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         Entry::text(27, "serial_number_part_4", 2, Observed),
         Entry::float(29, "battery1_soc", Percent, Scaling::UNIT, Verified),
         Entry::float(30, "battery1_temp", Celsius, Scaling::KELVIN_TENTHS, Verified),
+        // Each pack's block carries two condition words beside its charge and temperature, read out of the PD
+        // and BMS firmware (F190): the pack's AlarmEvent, 1 while any of its alarm bits is set, and its
+        // ProtectEvent, the protection word folded to one bit per class — the PD's own debug output calls
+        // these PACK1..4_FAULT. Both read 0 on a healthy three-pack stack.
+        Entry::int(31, "battery1_alarm", Vendor),
+        Entry::int(32, "battery1_protection", Vendor),
         Entry::float(41, "battery2_soc", Percent, Scaling::UNIT, Observed),
         // The per-pack block repeats every 12 registers, so the temperature of pack n sits one past its
-        // state of charge. Inferred from that symmetry alone: the reference device has one pack, which
-        // leaves 42, 54 and 66 reading zero exactly as the unused state-of-charge registers do.
-        Entry::float(42, "battery2_temp", Celsius, Scaling::KELVIN_TENTHS, Inferred),
+        // state of charge. Seen on a three-pack unit for packs 2 and 3; pack 4's follows the pattern.
+        Entry::float(42, "battery2_temp", Celsius, Scaling::KELVIN_TENTHS, Observed),
+        Entry::int(43, "battery2_alarm", Vendor),
+        Entry::int(44, "battery2_protection", Vendor),
         Entry::float(53, "battery3_soc", Percent, Scaling::UNIT, Observed),
-        Entry::float(54, "battery3_temp", Celsius, Scaling::KELVIN_TENTHS, Inferred),
+        Entry::float(54, "battery3_temp", Celsius, Scaling::KELVIN_TENTHS, Observed),
+        Entry::int(55, "battery3_alarm", Vendor),
+        Entry::int(56, "battery3_protection", Vendor),
         Entry::float(65, "battery4_soc", Percent, Scaling::UNIT, Observed),
         Entry::float(66, "battery4_temp", Celsius, Scaling::KELVIN_TENTHS, Inferred),
+        Entry::int(67, "battery4_alarm", Vendor),
+        Entry::int(68, "battery4_protection", Vendor),
         // Four 32-bit counters, each high half first. The high halves read zero throughout the capture,
         // so a 16-bit read of the low half alone gives the same answer today and a wrong one past
         // 6553.5 kWh. Named for what they count: another implementation calls these PV energy, and the
@@ -419,17 +431,19 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         Entry::float(109, "off_grid_voltage", Volt, Scaling::TENTHS, Verified),
         Entry::float(110, "off_grid_current", Ampere, Scaling::new(0.01, -300.0), Verified),
         Entry::float(111, "off_grid_power", Watt, Scaling::new(0.1, -3000.0), Verified),
-        // The pack voltage, and the other half of the DC-side measurement `battery_current` begins.
-        // Identified against the cells rather than from the firmware, which does not copy the BMS's
-        // `VoltageSum` anywhere: it holds to 16 × the mean cell voltage in 99.85 % of 408 402 frames,
-        // over a 22.0 to 58.3 V span, which no setpoint would do. The median ratio of 0.9964 is the mean
-        // of the highest and lowest cell overstating the true mean, not an error in the scale.
-        Entry::float(112, "battery_voltage", Volt, Scaling::TENTHS, Observed),
+        // The inverter's DC input voltage, which the power controller calls `GET_INV_INPUT_V` (F191). It is the
+        // pack voltage only while current flows: with the battery idle the input floats, and at the discharge
+        // floor with weak sun it swung between 18 and 58 V every few seconds while the cells sat at 52.6 V.
+        // Across three months it was within 5 % of 16 × the mean cell in every frame carrying at least
+        // 0.5 A, and off in 0.28 % of frames overall, all of them idle.
+        Entry::float(112, "inverter_input_voltage", Volt, Scaling::TENTHS, Observed),
         // The inverter's own temperature, which the sub-MCU calls `INV_TEMP` and biases the same way it
         // biases the pack temperatures. Distinct from `device_temp`: across the capture this runs
         // 11.8 to 74.7 °C while `device_temp` peaks at 51.1 °C, which is a heatsink against a board.
         Entry::float(113, "inverter_temp", Celsius, Scaling::KELVIN_TENTHS, Observed),
-        Entry::float(114, "unknown_114", NoUnit, Scaling::UNIT, Inferred),
+        // The inverter's DC bus, which the power controller calls `GET_INV_BUS_V` (F192). 406.6 to 482.7 V in
+        // every frame where the device fed the grid, and about 14.6 V with the inverter stopped.
+        Entry::float(114, "inverter_bus_voltage", Volt, Scaling::TENTHS, Observed),
         Entry::float(115, "grid_voltage", Volt, Scaling::HUNDREDTHS, Observed),
         // The on-grid half: zero while the device runs off-grid, which is what separates it from
         // register 5. Register 5 reports whichever output is live; this one only the grid.
@@ -439,12 +453,12 @@ pub const INPUT_REGISTERS: &[InputRegister] = {
         // scale. It carries no information `ac_power` does not — the two correlate at −0.9994 — so it is
         // here to be correct rather than because a dashboard needs it.
         Entry::float(117, "grid_current", Ampere, Scaling::new(0.01, -300.0), Observed),
-        // The battery's own current, and with `battery_voltage` the whole of what this device measures on
-        // the DC side: `battery_charge_power` is taken on the AC side of the converter, and
-        // `battery_soc_total` comes from a gauge that drifts. Positive while charging, and ±17.6 A at the
-        // extremes — which at pack voltage is the 800 to 1000 W the hardware is rated for, and is what
-        // settles the scale as tenths of an amp rather than hundredths or units. Multiplied by 112 it
-        // tracks `battery_charge_power` at 0.9989, the two differing by the converter's losses.
+        // The battery's own current, and the one reading this device takes on the battery's DC side:
+        // `battery_charge_power` is a balance taken past the converter, and `battery_soc_total` comes from
+        // a gauge that drifts. Positive while charging, and ±17.6 A at the extremes — which at pack voltage
+        // is the 800 to 1000 W the hardware is rated for, and is what settles the scale as tenths of an amp
+        // rather than hundredths or units. Multiplied by 112, which is the pack voltage whenever this is not
+        // zero, it tracks `battery_charge_power` at 0.9989, the two differing by the converter's losses.
         Entry::float(118, "battery_current", Ampere, Scaling::new(0.1, -3000.0), Observed),
         // Four component versions in two registers, one per octet. Together with the datalogger's own
         // version they make the six-field string the vendor identifies a release by; see
@@ -1146,9 +1160,9 @@ mod tests {
         assert_eq!(ac.unit, Unit::Watt);
         assert!(ac.scaling.is_signed());
 
-        // 9 and 31 are gaps in the map, not registers with unknown meaning.
+        // 9 and 69 are gaps in the map, not registers with unknown meaning.
         assert!(InputRegister::lookup(Register(9)).is_none());
-        assert!(InputRegister::lookup(Register(31)).is_none());
+        assert!(InputRegister::lookup(Register(69)).is_none());
     }
 
     #[test]

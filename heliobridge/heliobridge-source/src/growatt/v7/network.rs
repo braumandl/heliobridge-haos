@@ -377,6 +377,22 @@ impl Entry {
         body.split('&').filter_map(Self::parse_one).collect()
     }
 
+    /// If this entry is unpaired and the list also holds a paired one, the number of that paired entry.
+    ///
+    /// Such an entry stops the device from using the paired accessory's reading. A search over a paired
+    /// accessory creates one: the device keeps the pairing and adds a second, empty entry. A pairing that
+    /// fails part-way leaves one behind as well. The reading stays unused for as long as the extra entry
+    /// exists, and waiting does not help. Deleting only the extra entry brings the reading back and keeps
+    /// the pairing.
+    pub fn blocks(&self, list: &[Self]) -> Option<u16> {
+        if self.mode != 7 || self.state != State::Registered {
+            return None;
+        }
+        list.iter()
+            .find(|other| other.mode == 7 && other.state.is_paired())
+            .map(|paired| paired.number)
+    }
+
     /// One `<type>-<mode>-<state>,<serial>,<address>` row.
     fn parse_one(row: &str) -> Option<Self> {
         let row = row.trim_matches(|character: char| character == '\0' || character.is_whitespace());
@@ -409,13 +425,18 @@ impl Entry {
     }
 }
 
-/// The serial register 123 is reporting, if it is reporting one.
+/// The serials register 123 is reporting, in the order it lists them.
 ///
-/// `0` is the register's way of saying nothing was found, and is not a serial. Anything else is a decimal
-/// MAC. A server **must** read this as an integer: it is not the accessory's printed serial number.
-pub fn found(value: &str) -> Option<Serial> {
-    let value = value.trim_matches(|character: char| character == '\0' || character.is_whitespace());
-    Serial::parse(value).filter(|serial| serial.get() != 0)
+/// `0` is the register's way of saying nothing was found, and is not a serial. Anything else is one decimal MAC
+/// per accessory found, several joined by `&`. A server **must** read each as an integer: it is not the
+/// accessory's printed serial number. An item that does not parse is left out rather than losing the rest.
+pub fn found(value: &str) -> Vec<Serial> {
+    value
+        .trim_matches(|character: char| character == '\0' || character.is_whitespace())
+        .split('&')
+        .filter_map(Serial::parse)
+        .filter(|serial| serial.get() != 0)
+        .collect()
 }
 
 #[cfg(test)]
@@ -621,10 +642,48 @@ mod tests {
     }
 
     #[test]
+    fn an_unpaired_entry_beside_a_paired_one_is_named_as_blocking_it() {
+        // What a search over a paired meter leaves behind, and what a failed pairing does too: while 112
+        // exists the device stops using 111's reading.
+        let list = Entry::parse_list("DEV:111-7-3,187723572702975,192.168.2.212&112-7-0,,");
+        assert_eq!(list[0].blocks(&list), None, "the paired entry blocks nothing");
+        assert_eq!(list[1].blocks(&list), Some(111));
+
+        // Alone, an unpaired entry is a search in progress, and a deleted one blocks nothing.
+        let alone = Entry::parse_list("DEV:111-7-0,,");
+        assert_eq!(alone[0].blocks(&alone), None);
+        let tombstone = Entry::parse_list("DEV:111-7-3,187723572702975,192.168.2.212&112-7-5,,");
+        assert_eq!(tombstone[1].blocks(&tombstone), None);
+
+        // Two pairings side by side are both in use as far as the list can say; neither blocks the other.
+        let both = Entry::parse_list("DEV:111-7-3,187723572702975,192.168.2.212&112-7-3,18838586676582,192.168.2.213");
+        assert!(both.iter().all(|entry| entry.blocks(&both).is_none()));
+    }
+
+    #[test]
     fn register_123_reports_nothing_as_zero_rather_than_as_a_serial() {
-        assert_eq!(found("0"), None);
-        assert_eq!(found("0\0"), None);
-        assert_eq!(found(""), None);
-        assert_eq!(found("187723572702975").map(Serial::get), Some(DECIMAL));
+        assert!(found("0").is_empty());
+        assert!(found("0\0").is_empty());
+        assert!(found("").is_empty());
+        assert_eq!(
+            found("187723572702975")
+                .into_iter()
+                .map(Serial::get)
+                .collect::<Vec<_>>(),
+            [DECIMAL]
+        );
+    }
+
+    #[test]
+    fn register_123_lists_every_accessory_a_search_found() {
+        // Two meters answering one search arrive in one value, joined by `&`. Read as a single number it
+        // parses as nothing, and both candidates would be lost.
+        let both = found("187723572702975&18838586676582\0");
+        assert_eq!(
+            both.iter().map(|serial| serial.get()).collect::<Vec<_>>(),
+            [DECIMAL, 0x1122_3344_5566]
+        );
+        // One that does not parse costs only itself.
+        assert_eq!(found("187723572702975&bogus").len(), 1);
     }
 }

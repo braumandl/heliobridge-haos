@@ -13,7 +13,9 @@
 use core::fmt;
 use std::collections::HashSet;
 
-use crate::driver::catalogue::{Catalogue as Registers, Measurement, Setting as SettingInfo, Shape as Control};
+use crate::driver::catalogue::{
+    Catalogue as Registers, Measurement, PowerFlows, Setting as SettingInfo, Shape as Control,
+};
 use crate::homeassistant::command::Permitted;
 use crate::model::{Scaling, Unit};
 
@@ -177,6 +179,9 @@ pub const RESTING_VOLTAGE: &str = "battery_resting_cell_voltage";
 /// Whether the reported state of charge is credible against that resting voltage.
 pub const SOC_CREDIBLE: &str = "battery_soc_credible";
 
+/// The power the unit consumes itself, which the device does not report as such.
+pub const CONVERSION_LOSS: &str = "conversion_loss";
+
 /// The reading that says whether the device currently has a meter reporting.
 pub const METER_CONNECTED: &str = "meter_connected";
 
@@ -185,6 +190,14 @@ pub const OFF_GRID_ACTIVE: &str = "off_grid_mode_active";
 
 /// The BMS's heater state: one bit per pack, set while that pack's heater is energised.
 pub const HEATER_STATE: &str = "battery_heater_state";
+
+/// Each pack's heater, decoded from [`HEATER_STATE`]: the entry at index n reads bit n, pack n+1's relay.
+pub const HEATERS: [&str; 4] = [
+    "battery1_heater",
+    "battery2_heater",
+    "battery3_heater",
+    "battery4_heater",
+];
 
 /// The control that supplies a meter reading to the device.
 pub const METER_READING: &str = "supplied_meter_reading";
@@ -689,10 +702,12 @@ impl Entity {
     /// a pack that diverges at the top of charge terminates early — which is what makes the BMS's own
     /// health estimate read low. Diagnostic rather than a reading: it says something about the hardware's
     /// condition, not about the energy flowing.
+    ///
+    /// Pack 1's, like the two cell voltages it comes from: on a stack they are the first pack's alone.
     pub fn cell_spread() -> Self {
         Self {
             key: CELL_SPREAD,
-            name: "Battery cell spread".to_owned(),
+            name: "Battery 1 cell spread".to_owned(),
             component: Component::Sensor,
             device_class: Some("voltage"),
             unit: Some("mV"),
@@ -715,10 +730,11 @@ impl Entity {
     ///
     /// Unavailable until the pack has rested that long, which is honest: there is no such measurement
     /// before then, and a live value in its place would invite exactly the comparison it cannot support.
+    /// Pack 1's, as the cell voltages are.
     pub fn resting_voltage() -> Self {
         Self {
             key: RESTING_VOLTAGE,
-            name: "Battery resting cell voltage".to_owned(),
+            name: "Battery 1 resting cell voltage".to_owned(),
             component: Component::Sensor,
             device_class: Some("voltage"),
             unit: Some("mV"),
@@ -742,17 +758,66 @@ impl Entity {
     ///
     /// It reports nothing across most of the range, since lithium iron phosphate rests at almost the same
     /// voltage from a fifth full to four fifths. The chemistry only speaks at the knees, so that is where
-    /// this speaks.
+    /// this speaks. Pack 1's cells against pack 1's own state of charge, which on a single pack is the total.
     pub fn soc_credible() -> Self {
         Self {
             key: SOC_CREDIBLE,
-            name: "State of charge disagrees with cell voltage".to_owned(),
+            name: "Battery 1 state of charge disagrees with cell voltage".to_owned(),
             component: Component::BinarySensor,
             device_class: Some("problem"),
             unit: None,
             category: Some(Category::Diagnostic),
             precision: None,
             shape: Shape::Signal { on: "1", off: "0" },
+            source: Some(Source::Telemetry),
+            presence: Presence::Device,
+            enabled: true,
+            gate: None,
+        }
+    }
+
+    /// Whether one pack's heater is energised, from its bit of [`HEATER_STATE`].
+    ///
+    /// On the dashboard rather than among the diagnostics: a heater draws about 120 W out of what charging
+    /// delivers and runs while the BMS caps the charge current for the cold, so it is the explanation for a
+    /// winter morning's slow charge (F184). `running` because Home Assistant then says *Running*, which is
+    /// what a heater either is; `heat` would read *Hot*, the opposite of why it is on.
+    ///
+    /// On weak sun with the battery idle it runs from the solar side and switches every few seconds (F193):
+    /// that toggling is the relay, not noise. Pack 1's bit was seen to follow both; the other packs' are read
+    /// out of the BMS firmware.
+    pub fn heater(key: &'static str, pack: u16) -> Self {
+        Self {
+            key,
+            name: format!("Battery {pack} heater"),
+            component: Component::BinarySensor,
+            device_class: Some("running"),
+            unit: None,
+            category: None,
+            precision: None,
+            shape: Shape::Signal { on: "1", off: "0" },
+            source: Some(Source::Telemetry),
+            presence: Presence::Device,
+            enabled: true,
+            gate: None,
+        }
+    }
+
+    /// The power the unit consumes itself: PV in, less what went into the battery and out of the AC side.
+    ///
+    /// Only where all three are measured, so the balance closes on measurements rather than on the
+    /// controller's presented figures, which count this very loss as charge. Diagnostic: it describes the
+    /// equipment, not where the energy went.
+    pub fn conversion_loss() -> Self {
+        Self {
+            key: CONVERSION_LOSS,
+            name: "Conversion loss".to_owned(),
+            component: Component::Sensor,
+            device_class: Some("power"),
+            unit: Some("W"),
+            category: Some(Category::Diagnostic),
+            precision: Some(0),
+            shape: Shape::Reading(Some(StateClass::Measurement)),
             source: Some(Source::Telemetry),
             presence: Presence::Device,
             enabled: true,
@@ -870,9 +935,10 @@ pub const BATTERY_PACKS: u16 = 4;
 
 /// Which entities one device gets.
 ///
-/// The three things that vary between installations, in one place: how much of the schedule is exposed,
-/// whether this bridge is allowed to write, and how much battery is attached. All three are known only at
-/// runtime, so the catalogue is built per device rather than being a constant.
+/// The four things that vary between installations, in one place: how much of the schedule is exposed,
+/// whether this bridge is allowed to write, how much battery is attached, and which power flows the product
+/// measures. All four are known only at runtime, so the catalogue is built per device rather than being a
+/// constant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Catalogue {
     /// How many schedule slots get entities, 1–9. Each adds five.
@@ -889,6 +955,11 @@ pub struct Catalogue {
     /// is deliberately no "unknown" here — it would produce a second catalogue identical to this one, and a
     /// second announcement of it.
     pub packs: u16,
+    /// Which of the device's power flows are measured rather than presented.
+    ///
+    /// From the driver, for the product the device says it is, and nothing until it has said: a measured
+    /// flow takes its presented reading's key, so which entities read what depends on the product.
+    pub flows: PowerFlows,
 }
 
 impl Default for Catalogue {
@@ -897,6 +968,7 @@ impl Default for Catalogue {
             slots: 1,
             permitted: Permitted::default(),
             packs: 1,
+            flows: PowerFlows::default(),
         }
     }
 }
@@ -932,13 +1004,30 @@ impl Catalogue {
             .collect();
 
         let claimed: HashSet<&'static str> = settings.iter().map(|entity| entity.key).collect();
-        let readings = measurements
+        let readings: Vec<Entity> = measurements
             .iter()
             .filter_map(Entity::for_reading)
             .filter(|entity| self.includes(entity))
-            .filter(|entity| !claimed.contains(entity.key));
+            .filter(|entity| !claimed.contains(entity.key))
+            .collect();
+        // One per attached pack, decoded from the word that carries them all, and only where the product's
+        // map has that word.
+        let heaters: Vec<Entity> = if reported.contains(HEATER_STATE) {
+            HEATERS
+                .into_iter()
+                .zip(1_u16..)
+                .map(|(key, pack)| Entity::heater(key, pack))
+                .filter(|entity| self.includes(entity))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let reported = self.reported(&readings);
 
         readings
+            .into_iter()
+            .chain(reported)
+            .chain(self.measures_loss().then(Entity::conversion_loss))
             .chain(settings)
             .chain([Entity::connected(), Entity::last_update(), Entity::bridge_version()])
             .chain([Entity::wifi_signal(), Entity::data_interval(), Entity::serial_number()])
@@ -948,6 +1037,7 @@ impl Catalogue {
                 Entity::accessory_list("accessory_list_rf", "Accessories on the LoRa radio"),
             ])
             .chain([Entity::cell_spread(), Entity::resting_voltage(), Entity::soc_credible()])
+            .chain(heaters)
             // An action has nothing to publish but a control, so refusing writes withdraws it entirely
             // rather than downgrading it to a reading the way a setting does. The meter controls go the
             // same way: both are write-only, so read-only versions of them would be entities that can
@@ -957,6 +1047,40 @@ impl Catalogue {
             .chain(self.permitted.writes.then(Entity::withdraw_meter_reading))
             .chain(self.permitted.writes.then(Entity::pair_lora_accessory))
             .collect()
+    }
+
+    /// The presented readings a measured flow displaces, each under its reported name.
+    ///
+    /// The measured value takes the presented reading's key, so the entity people already have — its
+    /// history, its place on a dashboard — goes on with the measurement. The presented figure stays
+    /// available beside it, switched off: it is the controller's summary, with dead bands, and someone
+    /// comparing against the vendor's app is the one who wants it.
+    fn reported(self, readings: &[Entity]) -> Vec<Entity> {
+        let flows = self.flows;
+        let displaced = [
+            flows.pv.map(|flow| (flow.presented, flow.reported)),
+            flows.battery.map(|flow| (flow.presented, flow.reported)),
+            flows.ac_output.map(|flow| (flow.presented, flow.reported)),
+        ];
+        displaced
+            .into_iter()
+            .flatten()
+            .filter_map(|(presented, key)| {
+                let entity = readings.iter().find(|entity| entity.key == presented)?;
+                Some(Entity {
+                    key,
+                    name: format!("{} (reported)", entity.name),
+                    category: Some(Category::Diagnostic),
+                    enabled: false,
+                    ..entity.clone()
+                })
+            })
+            .collect()
+    }
+
+    /// Whether every flow the conversion loss needs is measured.
+    const fn measures_loss(self) -> bool {
+        self.flows.pv.is_some() && self.flows.battery.is_some() && self.flows.ac_output.is_some()
     }
 
     /// Entities this program once published and no longer does.
@@ -982,6 +1106,9 @@ impl Catalogue {
         // `firmware_version` instead — a dashboard reading of `3596` meant nothing to anyone.
         (Component::Sensor, "sw_version_part_1"),
         (Component::Sensor, "sw_version_part_2"),
+        // Input register 112 was published as `battery_voltage` up to 0.9.x. It is the inverter's input
+        // voltage, which floats while the battery is idle, and is published under that name instead (F191).
+        (Component::Sensor, "battery_voltage"),
     ];
 
     /// Every `(component, key)` a reconciliation has to retract if it finds it, on top of what
@@ -1009,11 +1136,18 @@ impl Catalogue {
     /// differently. Both forms of every setting are included: refusing writes changes an entity's
     /// *component*, and therefore its discovery topic, so a `switch` that became a `binary_sensor` leaves a
     /// retained message behind under its old name.
+    ///
+    /// **The entities a measured flow adds are left out**, deliberately. The first announcement of a session
+    /// comes before the identity report, so before the product — and therefore its flows — is known.
+    /// Reconciling it against them would withdraw them, which removes them from Home Assistant along with
+    /// anyone's choice to enable one, only for the announcement five seconds later to recreate them. A
+    /// device does not change product, so there is nothing for this sweep to clean up.
     pub fn everything<D: Registers>(driver: &D) -> Vec<Entity> {
         let widest = Self {
             slots: driver.slots(),
             permitted: Permitted::default(),
             packs: BATTERY_PACKS,
+            flows: PowerFlows::default(),
         };
         // Two passes cover every component a setting can be published as: with writes refused, each control
         // becomes a reading, and that includes the one setting whose reachability is configurable on its own.
@@ -1080,8 +1214,9 @@ fn state_class(device_class: Option<&'static str>) -> StateClass {
 /// By name, as the diagnostics rule is. The register map calls these `*_faults` and the specification
 /// documents them as flags words with a bit table each; nothing else in either map is a bitfield.
 fn is_flags(name: &str) -> bool {
-    // The heater state too: a word with one bit per pack, which reads at a glance in hexadecimal.
-    name.ends_with("_faults") || name == HEATER_STATE
+    // The heater state too: a word with one bit per pack, which reads at a glance in hexadecimal. And each
+    // pack's protection word, one bit per class of protection.
+    name.ends_with("_faults") || name.ends_with("_protection") || name == HEATER_STATE
 }
 
 /// Whether a reading is a 0/1 condition rather than a quantity, and the device class that says which.
@@ -1097,6 +1232,8 @@ fn signal_class(name: &str) -> Option<&'static str> {
     match name {
         METER_CONNECTED => Some("connectivity"),
         OFF_GRID_ACTIVE => Some("running"),
+        // A pack's alarm state: 1 while any of its alarm bits is set, which Home Assistant reads as Problem.
+        _ if name.ends_with("_alarm") => Some("problem"),
         _ => None,
     }
 }
@@ -1140,13 +1277,21 @@ fn diagnostic(name: &str) -> Option<Category> {
         // reading of what the house is doing.
         || name.contains("cell")
         || name.contains("fault")
+        // A pack's alarm and protection words: its condition, for the moment something is wrong.
+        || name.ends_with("_alarm")
+        || name.ends_with("_protection")
         // The vendor's smart plugs, on the same footing as the other accessories: something an
         // installation either has or has not, and zero throughout for one that has not.
         || name.starts_with("smart_plug")
         // A readback of a setting Home Assistant already offers as a switch. It earns a place for the
         // moment the two disagree, not a place on the dashboard beside the switch itself.
         || name == OFF_GRID_ACTIVE
-        || name == HEATER_STATE;
+        || name == HEATER_STATE
+        // Voltages inside the unit: the inverter's input, which is the pack's only while current flows and
+        // floats between 18 and 58 V when it does not, and the inverter's DC bus. Something to look at while
+        // investigating, not beside the readings.
+        || name == "inverter_input_voltage"
+        || name == "inverter_bus_voltage";
     equipment.then_some(Category::Diagnostic)
 }
 
@@ -1220,7 +1365,11 @@ const ACRONYMS: &[&str] = &["ac", "dc", "pv", "usb", "id", "ip"];
 ///
 /// Not in [`ACRONYMS`]: these are written short in the protocol and said long by people, so an entity name
 /// carrying the short form asks the reader to know the field name.
-const SPELLED: &[(&str, &str)] = &[("soc", "state of charge"), ("soh", "state of health")];
+const SPELLED: &[(&str, &str)] = &[
+    ("soc", "state of charge"),
+    ("soh", "state of health"),
+    ("temp", "temperature"),
+];
 
 /// Settings published switched off, because nothing is known to depend on them.
 ///
@@ -1238,41 +1387,43 @@ const NAMED: &[(&str, &str)] = &[
     ("anti_backflow_enabled", "Export limitation"),
     ("anti_backflow_power_percent", "Export limit"),
     ("grid_power_allowed", "Grid charging allowed"),
-    ("ac_couple_enabled", "AC couple enable"),
     ("always_on", "Always on"),
     ("battery_soc_total", "Battery state of charge"),
-    ("battery_soh", "Battery health"),
+    ("battery_soh", "Battery state of health"),
+    // The BMS reports the cell extremes of the first pack alone, on a stack too: the field says "battery",
+    // and taken for the whole stack it would hide the other packs' cells (F190).
+    ("battery_cell_voltage_max", "Battery 1 cell voltage max"),
+    ("battery_cell_voltage_min", "Battery 1 cell voltage min"),
     ("battery_charge_status", "Battery status"),
     ("battery_charge_power", "Battery power"),
-    ("battery_charge_energy_today", "Battery charged today"),
-    ("battery_discharge_energy_today", "Battery discharged today"),
-    ("ac_output_energy_today", "AC output today"),
-    ("energy_today", "Energy today"),
-    ("pv_power_total", "Solar power"),
+    ("pv_power_total", "PV power"),
     ("household_load_total", "Household load"),
     ("household_load_excl_groplug", "Household load, excluding plugs"),
     ("charge_limit_upper", "Charge limit, upper"),
     ("charge_limit_lower", "Charge limit, lower"),
-    // Every power that is an *output* says so, so that the three of them read as one family beside the
-    // slot and default settings that command them. The field names are left alone: they are the
-    // specification's, and appear in the state topic and in every capture.
-    ("ac_power", "AC output power"),
-    ("on_grid_power", "On-grid output power"),
-    ("off_grid_power", "Off-grid output power"),
+    // The settings that command output say so, and read as one family with the slots. The measured powers
+    // do not: AC and on-grid power run both ways — negative while the device charges from the grid — and
+    // the off-grid socket only ever delivers, so "output" would add nothing there. Off-grid is hyphenated, as
+    // the words are written, where the generated label would read "Off grid". The field names are left
+    // alone: they are the specification's, and appear in the state topic and in every capture.
+    ("ac_power", "AC power"),
+    ("on_grid_power", "On-grid power"),
+    ("off_grid_voltage", "Off-grid voltage"),
+    ("off_grid_current", "Off-grid current"),
+    ("off_grid_power", "Off-grid power"),
     ("default_output_power", "Default output power"),
     // "Grid faults: 0" reads as a count of faults. These are words of flags, and the label has to say so.
     ("internal_faults", "Internal fault flags"),
     ("battery_faults", "Battery fault flags"),
     ("grid_faults", "Grid fault flags"),
     ("output_faults", "Output fault flags"),
-    ("device_temp", "Device temperature"),
-    ("battery1_temp", "Battery temperature"),
-    ("inverter_temp", "Inverter temperature"),
+    ("battery1_protection", "Battery 1 protection flags"),
+    ("battery2_protection", "Battery 2 protection flags"),
+    ("battery3_protection", "Battery 3 protection flags"),
+    ("battery4_protection", "Battery 4 protection flags"),
     ("wifi_signal", "Wi-Fi signal"),
     ("off_grid_mode_active", "Off-grid mode active"),
     ("battery_heater_state", "Battery heater state"),
-    ("smart_plug_power", "Smart plug load"),
-    ("smart_plug_connected", "Smart plugs connected"),
 ];
 
 #[cfg(test)]
@@ -1281,6 +1432,7 @@ mod tests {
         Catalogue, Category, Component, Entity, Gate, HEATER_STATE, METER_CONNECTED, OFF_GRID_ACTIVE, Shape, Source,
         StateClass, VERSION_PARTS,
     };
+    use crate::driver::catalogue::Catalogue as _;
     use crate::growatt::driver::Growatt;
     use crate::growatt::v7::registers::{
         Availability, ConfigRegister, HOLDING_REGISTERS, HoldingRegister, INPUT_REGISTERS, InputRegister, Kind,
@@ -1339,6 +1491,137 @@ mod tests {
             .find(|entry| entry.name == name)
             .unwrap_or_else(|| panic!("no reading {name}"));
         Entity::for_reading(register).expect("published")
+    }
+
+    /// The catalogue a product gets once it has said what it is.
+    fn identified(device_type: &str) -> Vec<Entity> {
+        Catalogue {
+            flows: Growatt.power_flows(Some(device_type)),
+            ..Catalogue::default()
+        }
+        .entities(&Growatt)
+    }
+
+    #[test]
+    fn a_presented_reading_a_measurement_displaces_stays_beside_it_switched_off() {
+        let nexa = identified("72");
+        let entity = |key: &str| {
+            nexa.iter()
+                .find(|entity| entity.key == key)
+                .unwrap_or_else(|| panic!("no {key}"))
+        };
+
+        // The measurement keeps the key, so the entity people have goes on with it.
+        assert_eq!(entity("battery_charge_power").name, "Battery power");
+        assert!(entity("battery_charge_power").enabled);
+        for (key, name) in [
+            ("battery_charge_power_reported", "Battery power (reported)"),
+            ("pv_power_total_reported", "PV power (reported)"),
+            ("ac_power_reported", "AC power (reported)"),
+        ] {
+            let reported = entity(key);
+            assert_eq!(reported.name, name);
+            assert!(
+                !reported.enabled,
+                "{key} is the controller's summary, not for a dashboard"
+            );
+            assert_eq!(reported.category, Some(Category::Diagnostic));
+            assert_eq!(reported.device_class, Some("power"));
+        }
+        assert!(entity("conversion_loss").enabled);
+
+        let noah = identified("61");
+        let keys: Vec<&str> = noah.iter().map(|entity| entity.key).collect();
+        assert!(keys.contains(&"pv_power_total_reported"));
+        for absent in ["battery_charge_power_reported", "ac_power_reported", "conversion_loss"] {
+            assert!(
+                !keys.contains(&absent),
+                "a NOAH measures nothing that would displace {absent}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_first_announcement_of_a_session_does_not_sweep_away_measured_flow_entities() {
+        // It comes before the identity report, and withdrawing these would delete them from Home Assistant
+        // — with anyone's choice to enable one — five seconds before they are announced again.
+        let swept: Vec<&str> = Catalogue::everything(&Growatt)
+            .iter()
+            .map(|entity| entity.key)
+            .collect();
+        for key in identified("72")
+            .iter()
+            .map(|entity| entity.key)
+            .filter(|key| key.ends_with("_reported") || *key == "conversion_loss")
+        {
+            assert!(!swept.contains(&key), "{key} would be withdrawn at every connect");
+        }
+    }
+
+    #[test]
+    fn each_attached_pack_reports_its_alarm_and_protection_and_no_other_does() {
+        let three = Catalogue {
+            packs: 3,
+            ..Catalogue::default()
+        }
+        .entities(&Growatt);
+        let entity = |key: &str| three.iter().find(|entity| entity.key == key);
+
+        for pack in ["battery1", "battery2", "battery3"] {
+            let alarm = entity(&format!("{pack}_alarm")).unwrap_or_else(|| panic!("no alarm for {pack}"));
+            assert_eq!(alarm.component, Component::BinarySensor);
+            assert_eq!(alarm.device_class, Some("problem"));
+            assert_eq!(alarm.category, Some(Category::Diagnostic));
+
+            let protection =
+                entity(&format!("{pack}_protection")).unwrap_or_else(|| panic!("no protection for {pack}"));
+            assert_eq!(protection.shape, Shape::Flags, "a protection word is one bit per class");
+            assert_eq!(protection.category, Some(Category::Diagnostic));
+            assert!(
+                protection.name.ends_with("protection flags"),
+                "0 is not a count of protections"
+            );
+        }
+        assert!(entity("battery4_alarm").is_none(), "a fourth pack is not attached");
+        assert!(entity("battery4_protection").is_none());
+    }
+
+    #[test]
+    fn each_attached_pack_has_a_heater_on_the_dashboard_and_no_other_does() {
+        let three = Catalogue {
+            packs: 3,
+            ..Catalogue::default()
+        }
+        .entities(&Growatt);
+        let entity = |key: &str| three.iter().find(|entity| entity.key == key);
+
+        for (key, name) in [
+            ("battery1_heater", "Battery 1 heater"),
+            ("battery2_heater", "Battery 2 heater"),
+            ("battery3_heater", "Battery 3 heater"),
+        ] {
+            let heater = entity(key).unwrap_or_else(|| panic!("no {key}"));
+            assert_eq!(heater.name, name);
+            assert_eq!(heater.component, Component::BinarySensor);
+            assert_eq!(heater.device_class, Some("running"), "Running, not Hot");
+            assert_eq!(
+                heater.category, None,
+                "it explains a slow charge, so it sits beside the readings"
+            );
+        }
+        assert!(entity("battery4_heater").is_none(), "a fourth pack is not attached");
+        // The word they come from stays, among the diagnostics.
+        assert_eq!(
+            entity(HEATER_STATE).map(|entity| entity.category),
+            Some(Some(Category::Diagnostic))
+        );
+
+        // A reconciliation has to know the fourth, or a stack that shrank would keep its heater forever.
+        assert!(
+            Catalogue::everything(&Growatt)
+                .iter()
+                .any(|entity| entity.key == "battery4_heater")
+        );
     }
 
     #[test]
@@ -1579,10 +1862,10 @@ mod tests {
     }
 
     #[test]
-    fn a_switch_with_no_observed_effect_carries_the_vendor_label() {
-        // The vendor's own wording, verbatim, and nothing beyond it. The device behaves identically with
-        // this set and clear (F151), so any name describing an effect would be inventing one.
-        assert_eq!(setting("ac_couple_enabled").name, "AC couple enable");
+    fn a_switch_with_no_observed_effect_is_named_for_its_field_alone() {
+        // The field's own words and nothing beyond them. The device behaves identically with this set and
+        // clear (F151), so any name describing an effect would be inventing one.
+        assert_eq!(setting("ac_couple_enabled").name, "AC couple enabled");
         assert_eq!(setting("ac_couple_enabled").component, Component::Switch);
     }
 
@@ -1639,6 +1922,8 @@ mod tests {
             "smart_plug_connected",
             "smart_plug_power",
             "off_grid_mode_active",
+            "inverter_input_voltage",
+            "inverter_bus_voltage",
         ] {
             assert_eq!(reading(key).category, Some(Category::Diagnostic), "{key}");
         }
@@ -1674,12 +1959,14 @@ mod tests {
         assert_eq!(current.precision, Some(1));
         assert_eq!(current.shape, Shape::Reading(Some(StateClass::Measurement)));
 
-        // Its other half, which makes DC power a multiplication rather than a guess at the cell count.
-        let volts = reading("battery_voltage");
+        // Its partner in the battery power, which is the pack voltage only while current flows (F191). It
+        // floats when the battery is idle, so it is a diagnostic rather than a reading of the battery.
+        let volts = reading("inverter_input_voltage");
+        assert_eq!(volts.name, "Inverter input voltage");
         assert_eq!(volts.device_class, Some("voltage"));
         assert_eq!(volts.unit, Some("V"));
         assert_eq!(volts.precision, Some(1));
-        assert_eq!(volts.category, None, "the pack voltage belongs on the dashboard");
+        assert_eq!(volts.category, Some(Category::Diagnostic));
 
         // The inverter's temperature is a second temperature, not a rename of the device's.
         assert_eq!(reading("inverter_temp").device_class, Some("temperature"));
@@ -1730,11 +2017,20 @@ mod tests {
     }
 
     #[test]
-    fn a_power_that_is_an_output_says_so() {
-        // They read as one family beside the slot and default settings that command them.
-        assert_eq!(reading("ac_power").name, "AC output power");
-        assert_eq!(reading("on_grid_power").name, "On-grid output power");
-        assert_eq!(reading("off_grid_power").name, "Off-grid output power");
+    fn a_grid_reading_is_named_after_its_field_with_off_grid_written_as_a_word() {
+        // The generated label would read "Off grid voltage" beside "Off-grid power".
+        for (key, name) in [
+            ("grid_voltage", "Grid voltage"),
+            ("grid_current", "Grid current"),
+            ("on_grid_power", "On-grid power"),
+            ("off_grid_voltage", "Off-grid voltage"),
+            ("off_grid_current", "Off-grid current"),
+            ("off_grid_power", "Off-grid power"),
+        ] {
+            assert_eq!(reading(key).name, name);
+        }
+        // AC power runs both ways, so it does not claim to be an output; the settings that command output do.
+        assert_eq!(reading("ac_power").name, "AC power");
         assert_eq!(setting("default_output_power").name, "Default output power");
         assert_eq!(setting("slot1_output_power").name, "Slot 1 output power");
 

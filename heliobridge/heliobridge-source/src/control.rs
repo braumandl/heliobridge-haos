@@ -77,6 +77,8 @@
 //! Every request becomes a [`Command`], which can only be built from the holding register map with a value
 //! inside the register's domain. There is no path from this socket to a register the encoder would refuse.
 
+pub mod client;
+
 use core::convert::Infallible;
 use core::time::Duration;
 use std::collections::HashMap;
@@ -418,6 +420,10 @@ pub struct AccessoryEntryView {
     pub access: Option<u16>,
     /// Whether the device is managing to read it.
     pub communicating: Option<bool>,
+    /// Set on an unpaired entry when the list also holds a paired one: the number of the paired entry. While
+    /// this entry exists the device does not use that accessory's reading. Deleting this entry fixes it and
+    /// keeps the pairing.
+    pub blocks: Option<u16>,
 }
 
 /// The accessory searches this bridge has open.
@@ -2009,6 +2015,7 @@ impl Api {
                     model: report.map(|report| report.model.clone()),
                     access: report.map(|report| report.access),
                     communicating: report.map(|report| report.communicating),
+                    blocks: entry.blocks,
                 }
             })
             .collect()
@@ -2135,24 +2142,24 @@ impl Api {
                                 .map(|entry| entry.value.clone())
                         })
                         .flatten();
-                    if let Some(serial) = value.and_then(|value| driver.accessory_found(&value))
-                        && !found.contains(&serial)
-                    {
-                        {
-                            found.push(serial);
-                            let line = serde_json::json!({
-                                "serial": serial.to_string(),
-                                "mac": driver.accessory_mac(serial),
-                            });
-                            let mut line = line.to_string();
-                            line.push('\n');
-                            if tx.send(Ok(line)).await.is_err() {
-                                // The caller left. The device goes on searching regardless — the window is
-                                // its own, not this request's — so there is nothing to stop, only to stop
-                                // watching.
-                                tracing::debug!(%device, "a caller stopped reading an accessory search");
-                                return;
-                            }
+                    let serials = value.map(|value| driver.accessory_found(&value)).unwrap_or_default();
+                    // One report can carry several accessories, and each is a candidate of its own.
+                    for serial in serials {
+                        if found.contains(&serial) {
+                            continue;
+                        }
+                        found.push(serial);
+                        let line = serde_json::json!({
+                            "serial": serial.to_string(),
+                            "mac": driver.accessory_mac(serial),
+                        });
+                        let mut line = line.to_string();
+                        line.push('\n');
+                        if tx.send(Ok(line)).await.is_err() {
+                            // The caller left. The device goes on searching regardless — the window is its
+                            // own, not this request's — so there is nothing to stop, only to stop watching.
+                            tracing::debug!(%device, "a caller stopped reading an accessory search");
+                            return;
                         }
                     }
                 }

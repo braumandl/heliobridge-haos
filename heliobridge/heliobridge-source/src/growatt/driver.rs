@@ -10,7 +10,7 @@
 //! would change.
 
 use crate::driver::arbiter::{Arbiter, Direction, Intent};
-use crate::driver::catalogue::Catalogue;
+use crate::driver::catalogue::{Catalogue, PowerFlows};
 use core::time::Duration;
 
 use crate::driver::accessories::{Enrolled, Enrols};
@@ -90,6 +90,10 @@ impl Catalogue for Growatt {
 
     fn measurements(&self) -> Vec<Self::Measurement> {
         catalogue::measurements()
+    }
+
+    fn power_flows(&self, device_type: Option<&str>) -> PowerFlows {
+        Product::reported(device_type).power_flows()
     }
 
     fn config(&self, register: Register) -> Option<Self::ConfigField> {
@@ -200,9 +204,12 @@ impl Enrols for Growatt {
     }
 
     fn enrolled(&self, value: &str) -> Vec<Enrolled> {
-        network::Entry::parse_list(value)
+        let entries = network::Entry::parse_list(value);
+        let blocks: Vec<Option<u16>> = entries.iter().map(|entry| entry.blocks(&entries)).collect();
+        entries
             .into_iter()
-            .map(|entry| Enrolled {
+            .zip(blocks)
+            .map(|(entry, blocks)| Enrolled {
                 kind: entry.kind(),
                 entry: entry.number,
                 mode: entry.mode,
@@ -212,6 +219,7 @@ impl Enrols for Growatt {
                 paired: entry.state.is_paired(),
                 serial: entry.serial.map(network::Serial::get),
                 address: entry.address,
+                blocks,
             })
             .collect()
     }
@@ -220,8 +228,8 @@ impl Enrols for Growatt {
         network::forget(entry)
     }
 
-    fn accessory_found(&self, value: &str) -> Option<u64> {
-        network::found(value).map(network::Serial::get)
+    fn accessory_found(&self, value: &str) -> Vec<u64> {
+        network::found(value).into_iter().map(network::Serial::get).collect()
     }
 
     fn accessory_list(&self) -> &'static str {
