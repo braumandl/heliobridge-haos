@@ -10,7 +10,7 @@ RUN apt-get update \
     && cargo install cargo-zigbuild --version 0.23.0 --locked \
     && pip3 install --break-system-packages --no-cache-dir ziglang==0.16.0
 
-# Unmodified source tree from https://github.com/longsleep/heliobridge tag v0.10.0
+# Unmodified source tree from https://github.com/longsleep/heliobridge tag v0.11.0
 COPY heliobridge-source/ /build/
 RUN cargo zigbuild --release --locked --target x86_64-unknown-linux-musl \
     && install -D -m 0755 target/x86_64-unknown-linux-musl/release/heliobridge /out/heliobridge
@@ -19,7 +19,7 @@ RUN cargo zigbuild --release --locked --target x86_64-unknown-linux-musl \
 FROM ghcr.io/home-assistant/amd64-base:latest
 
 LABEL \
-    io.hass.version="0.10.0.1" \
+    io.hass.version="0.11.0.1" \
     io.hass.type="app" \
     io.hass.arch="amd64"
 

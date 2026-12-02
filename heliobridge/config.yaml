@@ -1,5 +1,5 @@
 name: Heliobridge
-version: "0.10.0.1"
+version: "0.11.0.1"
 slug: heliobridge
 description: Local TLS/MQTT bridge for a Growatt NEXA 2000 with Home Assistant MQTT Discovery
 url: "https://github.com/braumandl/heliobridge-haos"

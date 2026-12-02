@@ -19,6 +19,12 @@ address leads here. Any one of these does it:
   Home or Pi-hole. Limit it to the device's address if your DNS server can.
 - **A destination NAT rule** on your router, sending the device's traffic to port 7006 to Home Assistant.
 
+**Nothing else may hold port 7006 on Home Assistant.** A setup made for GroBro often has the Mosquitto app's
+SSL listener moved to port 7006, under *Network* in its settings, and then the device keeps reaching
+Mosquitto instead of this app. Put Mosquitto's `8883/tcp` back on 8883, or clear it, restart Mosquitto, and
+make sure this app's `7006/tcp` is 7006. Home Assistant cannot give one port to two apps, so whichever started
+second will not have had it.
+
 ## Options
 
 | Option | Default | What it does |
@@ -35,6 +41,9 @@ address leads here. Any one of these does it:
 | Broker URL, user, password | Home Assistant's broker | A different broker, `mqtt://host:port` |
 | Certificate file, key file | generated | A certificate of your own, below |
 | Log level | `info` | `debug` shows every frame |
+
+**In YAML mode, delete an option you do not want rather than leaving it empty.** `allow_from:` with nothing
+after it is refused when saving; without the line, heliobridge uses its own default.
 
 ### The relay
 
@@ -53,8 +62,9 @@ Switch the relay off to leave the cloud out entirely.
 **Cloud name servers.** If a DNS override sends `mqtt.growatt.com` to Home Assistant, it sends the relay
 there too, and the relay would connect to itself. The default asks two public resolvers instead — DNS4EU and
 Quad9, both unfiltered — and only for the relay's own lookup of the cloud. The cloud's certificate is checked
-either way. Clear the option to use the system's resolver, for instance when the device is pointed at Home
-Assistant directly and there is no override.
+either way. Set the option to `system` to use Home Assistant's own resolver, for instance when the device is
+pointed at Home Assistant directly and there is no override. Clearing it does not work: an option with a
+default comes back with that default.
 
 **Allowed device addresses.** Heliobridge accepts the device's connection only from the addresses and
 networks listed here, such as `192.168.2.238` or `192.168.2.0/24`; any other connection is dropped. Leave it
